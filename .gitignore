@@ -11,3 +11,4 @@ __pycache__
 omnicalib
 *.pdf
 .venv
+synthetic_data*

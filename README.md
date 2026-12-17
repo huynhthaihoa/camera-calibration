@@ -23,6 +23,10 @@ The library includes 4 scripts:
 - [calibration_images.py](calibration_images.py): script to **calibrate** the images (all images must be captured by the same camera)
 - [undistortion_images.py](undistortion_images.py): script to **undistort** the images
 
+Testing with synthetic data:
+- [synth_chessboard.py](synth_chessboard.py): script to **generate** chessboard images from a known camera (pinhole, fisheye or double sphere), with the ground truth saved next to them
+- [verify_synthetic.py](verify_synthetic.py): script to **calibrate** those images and compare the result with the known camera
+
 Utilities:
 - [utils.py](utils.py): Calibrator class and other utility functions
 - [Checkerboard-A3-55mm-6x4.pdf](Checkerboard-A3-55mm-6x4.pdf): checkerboard pattern file for calibrating the camera
@@ -186,6 +190,250 @@ example:
 python undistortion_images.py -i "input" -o "output" -c "C:\Users\hoa\Pictures\Camera Roll\calibration.xml" -s -z 1.0
 ```
 2. Press the button `Q` on the keyboard to finish inspecting images, or it will automatically finish if all images have been inspected.
+
+## 3. Synthetic chessboard images (verifying a calibration)
+
+Real photos never tell you the true camera, so you cannot see how far a calibration is from the truth. These two scripts make images from a camera you choose, then check how well the calibration recovers it. Use them to test the calibration pipeline, or to see how blur, noise, or board placement affect the result.
+
+Both scripts support the three camera models of this repo, with the same numbering as `-m` in the other scripts:
+
+| `--model` | Camera model | Parameters | Calibrated in `verify_synthetic.py` with |
+| --- | --- | --- | --- |
+| 0 (default) | pinhole + OpenCV distortion | `k1 k2 p1 p2 k3` | `cv2.calibrateCamera` |
+| 1 | fisheye (OpenCV `cv2.fisheye`) | `k1 k2 k3 k4` | `cv2.fisheye.calibrate` (see the note in 3.3) |
+| 2 | double sphere ([Usenko et al., 2018](https://github.com/VladyslavUsenko/basalt)) | $`\xi`$, $`\alpha`$ | `utils.DoubleSphereModel.calibrate` |
+
+The fisheye model maps the angle $`\theta`$ between a ray and the optical axis to the distorted angle $`\theta_d = \theta\,(1 + k_1\theta^2 + k_2\theta^4 + k_3\theta^6 + k_4\theta^8)`$, which sets the pixel's distance from the principal point. The double-sphere model projects a point onto two unit spheres whose centers are $`\xi`$ apart, then onto a pinhole camera shifted by $`\alpha/(1-\alpha)`$. Both models can see rays at more than 90° from the optical axis.
+
+### 3.1. How the images are made
+
+For every pixel, `synth_chessboard.py` works backward from the image to the board:
+
+1. **Pixel to ray.** Each pixel is split into `ss × ss` sub-samples (default 4 × 4). Each sub-sample is mapped back to the direction of the ray that lands there, by the inverse of the camera model:
+   - pinhole: $`K^{-1}`$, then the inverse of the distortion model, solved by iteration with `cv2.undistortPoints`;
+   - fisheye: $`K^{-1}`$, then Newton's method on $`\theta_d(\theta)`$;
+   - double sphere: the closed-form inverse from the paper.
+
+   Every ray is projected back and kept only if it lands on its own sub-sample (to within 0.001 px). Pixel centers sit at integer coordinates, as in OpenCV. The rays depend only on the camera, so they are computed once and reused for all views.
+2. **Ray to board.** For each view, every ray is intersected with the board plane ($`Z = 0`$ in board coordinates), and the hit point is colored black or white by its square. Points beyond the squares get a white border, and everything else is a gray background.
+3. **Average.** The sub-samples of each pixel are averaged, so square edges are smooth (anti-aliased), like in a real photo.
+4. **Optional effects** (all off by default), applied in this order:
+   - **lighting gradient** (`--light-gradient`): in step 2, the brightness of every board point falls linearly from one side of the board to the other, in a random direction per view. The gradient is fixed to the board, so it moves with it; the background is not affected.
+   - **shadow** (`--shadow`, `--shadow-soft`): also in step 2, a straight shadow edge crosses the board through a random point of the corner grid, at a random angle per view. The shadowed side is darker by the fraction `--shadow`, and the edge goes from light to shadow over `--shadow-soft` meters (0 = a hard edge).
+   - **glare** (`--glare`, `--glare-radius`): also in step 2, a bright spot centered on a random point of the corner grid adds $`G\,e^{-(d/R)^2}`$ gray levels, where $`d`$ is the distance on the board from the spot's center, $`G`$ is `--glare` and $`R`$ is `--glare-radius`.
+   - **motion blur** (`--motion`): camera shake during the exposure. The camera turns by `--motion` degrees about a random axis per view, at a steady speed. Steps 2 and 3 run for several camera rotations spread evenly over the exposure, and the images are averaged. By default the number of renders is chosen so that no corner moves more than 0.5 px between two of them (`--motion-steps` sets it by hand). The true corners are those of the mid-exposure pose, and every corner stays valid and inside `--margin` for the whole exposure.
+   - **vignetting** (`--vignette`): the whole image is multiplied by $`1 - V r^2`$, where $`r`$ is the distance from the image center divided by the distance to an image corner. So the brightness falls by the fraction $`V`$ at the corners.
+   - **blur, exposure and noise** (`--blur`, `--exposure`, `--noise`): Gaussian blur, then the image is multiplied by `--exposure`, then Gaussian noise is added. Every value is clipped to 0–255 when the image is saved, so bright areas (white squares, glare) can overexpose and lose all detail.
+
+   The effects use their own random numbers, so turning one on does not change the board poses or the directions of the other effects. None of them changes the geometry, so the true corners stay the same.
+
+Some pixels have no ray, because they lie outside the range where the model can be inverted (see 3.4). They are painted gray (128) for the pinhole model and black (0) for the fisheye and double-sphere models, like the dark area around a real fisheye image.
+
+Each view gets a random board pose: a tilt between 15° and 45° about a random axis in the board plane, a spin of up to ±30° in the plane, and a random position and depth. A pose is kept only if
+- every corner is at least `--margin` px inside the image,
+- neighboring corners are at least `--min-spacing` px apart (see 3.4), and
+- every corner is in front of the camera ($`z > 0`$) and inside the model's valid range:
+  - pinhole: the distortion model is still increasing (see 3.4);
+  - fisheye: $`\theta`$ stays below 95 % of the angle where $`\theta_d`$ stops increasing;
+  - double sphere: the point is inside the model's projection range.
+
+The true corner positions come from each model's own projection code: `cv2.projectPoints` for pinhole, `cv2.fisheye.projectPoints` for fisheye, and `utils.DoubleSphereModel.projectPoints` for double sphere. So they follow exactly the same model as the calibration.
+
+### 3.2. Generate the images
+
+```
+uv run --frozen python synth_chessboard.py --out synthetic_data
+uv run --frozen python synth_chessboard.py --model 1 --out synthetic_data_fisheye
+uv run --frozen python synth_chessboard.py --model 2 --out synthetic_data_ds
+```
+
+Each command writes `view_00.png` … `view_14.png` and `ground_truth.json` to its output folder. This takes about 40 s for pinhole, 11 s for fisheye, and 8 s for double sphere. Folders named `synthetic_data*` are git-ignored. The same `--seed` always gives the same images.
+
+Default camera for each model:
+
+| Parameter | Pinhole (`--model 0`) | Fisheye (`--model 1`) | Double sphere (`--model 2`) | Flag |
+| --- | --- | --- | --- | --- |
+| Image size | 1920 × 1080 | 1280 × 960 | 1280 × 960 | `--width`, `--height` |
+| Focal length in pixel heights, $`f`$ (OpenCV `fy`) | 1150 | 350 | 350 | `--f` |
+| Pixel aspect ratio, $`a = f_x / f_y`$ | 1.0435 (so `fx` ≈ 1200) | 1.0 | 1.0 | `--a` |
+| Principal point $`(u_0, v_0)`$ | (960, 540) | (640, 480) | (640, 480) | `--u0`, `--v0` |
+| Distortion | `k1 k2 p1 p2 k3` = `-0.2 0 0 0 0` | `k1 k2 k3 k4` = `0.05 -0.01 0.002 -0.0005` | $`\xi = -0.2`$, $`\alpha = 0.6`$ | `--dist` (5 values), `--fisheye-k` (4 values), `--xi`, `--alpha` |
+| Board-center depth, meters | 0.35 – 0.8 | 0.12 – 0.3 | 0.12 – 0.3 | `--distance MIN MAX` |
+| Skew | none ($`\theta = 90^\circ`$) | none | none | — |
+
+The pinhole camera is the one used in the 3D-vision note on the camera matrix. The fisheye and double-sphere cameras are made-up example values, not measured from a real lens. With them, the fisheye camera sees up to 122° from the optical axis, and the double-sphere camera up to about 122°, at the image corners. Each model uses only its own distortion flags: for example, `--dist` has no effect with `--model 1`.
+
+Other flags (the same for every model):
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--model` | 0 | camera model: 0 pinhole, 1 fisheye, 2 double sphere |
+| `--out` | `synthetic_data` | output folder |
+| `--cols`, `--rows` | 9, 6 | inner corners per row and per column (the board has 10 × 7 squares) |
+| `--square` | 0.025 | square side, meters |
+| `--views` | 15 | number of images |
+| `--tilt MIN MAX` | 15 45 | board tilt range, degrees |
+| `--margin` | 30 | min distance from every corner to the image border, px |
+| `--min-spacing` | 24 | min distance between neighboring corners in the image, px |
+| `--ss` | 4 | sub-samples per pixel side (anti-aliasing) |
+| `--blur` | 0 | Gaussian blur sigma, px (0 = off) |
+| `--noise` | 0 | Gaussian noise sigma, gray levels (0 = off) |
+| `--light-gradient` | 0 | fraction (0–1) by which board brightness falls across the board (0 = off) |
+| `--vignette` | 0 | fraction (0–1) by which brightness falls at the image corners (0 = off) |
+| `--shadow` | 0 | fraction (0–1) by which the shadowed side of a shadow edge is darker (0 = off) |
+| `--shadow-soft` | 0.002 | width of the shadow edge's transition, meters (0 = hard edge) |
+| `--glare` | 0 | gray levels added at the center of a glare spot (0 = off) |
+| `--glare-radius` | 0.03 | glare radius, meters (the added brightness falls to $`1/e`$ there) |
+| `--exposure` | 1 | brightness gain after blur; above 1, bright areas clip at 255 |
+| `--motion` | 0 | camera rotation during the exposure, degrees (0 = off) |
+| `--motion-steps` | 0 | renders averaged per view for `--motion` (0 = automatic) |
+| `--seed` | 0 | random seed for poses, noise and effect directions |
+
+Examples:
+```
+# blur and noise, closer to real photos
+uv run --frozen python synth_chessboard.py --out synthetic_data_noisy --blur 0.8 --noise 2 --seed 1
+
+# another pinhole camera: stronger barrel distortion, square pixels, 25 views
+uv run --frozen python synth_chessboard.py --out synthetic_data_wide --f 900 --a 1.0 --dist -0.3 0.08 0 0 0 --views 25
+
+# fisheye camera with blur and noise
+uv run --frozen python synth_chessboard.py --model 1 --out synthetic_data_fisheye_noisy --blur 0.8 --noise 2 --seed 1
+
+# uneven lighting (board gradient and vignetting) with noise, about 1 min
+uv run --frozen python synth_chessboard.py --out synthetic_data_light --light-gradient 0.6 --vignette 0.5 --noise 2
+
+# fisheye camera shaken by 1 degree during each exposure, about 2 min
+uv run --frozen python synth_chessboard.py --model 1 --out synthetic_data_fisheye_motion --motion 1
+
+# fisheye camera with a shadow edge across the board (half as bright on the shadowed side)
+uv run --frozen python synth_chessboard.py --model 1 --out synthetic_data_fisheye_shadow --shadow 0.5
+```
+
+`--motion` renders each view many times, so it is slow: the script prints the smear and the number of renders for each view. With `--motion 1`, the default pinhole camera needs 34–46 renders per view (smear 16–22 px, about 8.5 min for 15 views), and the fisheye camera 11–18 (smear 5–8 px).
+
+`ground_truth.json` holds:
+- the camera: `model` (`pinhole`, `fisheye` or `double_sphere`), `K`, `dist`, `f`, `a`, `image_size`. `dist` holds the model's own parameters: `[k1, k2, p1, p2, k3]`, `[k1, k2, k3, k4]` or `[xi, alpha]`. The fisheye model also records `theta_max_deg`, the angle where $`\theta_d`$ stops increasing.
+- the board: `cols`, `rows`, `square`;
+- the settings: `blur`, `noise`, `light_gradient`, `vignette`, `motion_deg`, `shadow`, `shadow_soft`, `glare`, `glare_radius`, `exposure`, `seed`, `supersampling`;
+- for each view: the file name, `rvec`, `tvec` (board to camera, as in OpenCV; mid-exposure with `--motion`), `tilt_deg`, and the true pixel position of every corner in OpenCV's order. With `--light-gradient`, also `light_angle_deg`, the direction in which the board gets darker. With `--motion`, also `motion_axis` (camera frame), `motion_steps`, and `motion_smear_px`, the longest path of a corner during the exposure. With `--shadow`, also `shadow_angle_deg` and `shadow_point` (a board point on the shadow line, meters); with `--glare`, also `glare_center` (board coordinates, meters).
+
+### 3.3. Calibrate and compare
+
+```
+uv run --frozen python verify_synthetic.py --data synthetic_data
+uv run --frozen python verify_synthetic.py --data synthetic_data_fisheye
+uv run --frozen python verify_synthetic.py --data synthetic_data_ds
+```
+
+The script reads the camera model from `ground_truth.json`, then
+1. detects the corners in every image with `cv2.findChessboardCorners`, or, where that fails, with `cv2.findChessboardCornersSB` (flag `CALIB_CB_EXHAUSTIVE`), as the repo's scripts do, and refines them with `cv2.cornerSubPix` (window `(11, 11)`). It prints a line for every board found only by `findChessboardCornersSB` and for every board not found, and the count of the former in the summary line,
+2. prints how far the detected corners are from the true ones. This checks the corner detector, before any calibration,
+3. calibrates with the solver for that model and prints true vs estimated values:
+   - pinhole: `cv2.calibrateCamera` with its default model (five distortion coefficients, no skew);
+   - fisheye: `cv2.fisheye.calibrate` with the repo's flags (`utils.FISHEYE_CALIBRATION_FLAGS`: recompute extrinsics, no skew) **plus a starting guess**. See the note below;
+   - double sphere: `utils.DoubleSphereModel.calibrate`, the repo's own least-squares solver.
+
+> **Note: the fisheye calibration here starts from a guess, unlike the repo's scripts.**
+> `verify_synthetic.py` adds `cv2.CALIB_USE_INTRINSIC_GUESS` and starts from $`f_0 = \max(w, h)/\pi`$ (407 px for 1280 × 960), the image center, and zero distortion. This $`f_0`$ is the focal length of an equidistant lens that sees 180° across the larger image side. The start uses no ground truth.
+>
+> Why: without a guess, `cv2.fisheye.calibrate` diverges for the default fisheye camera, even when it gets the exact true corners. On OpenCV 5.0 it stops with `Assertion failed: fabs(norm_u1) > 0 in function 'InitExtrinsics'`; on OpenCV 4.14 it ends with an RMS error of about 220 px. In our tests OpenCV's own start behaves like $`f_0 = \max(w, h)/2`$, which is 640 px here, 1.8 times the true 350 px. Passing 640 px as a guess gives exactly the same result as passing no guess. This was found by experiment, not read from the OpenCV source. On the default images, starts between 330 px and 500 px converged to the true camera.
+>
+> The repo's own fisheye calibration (`calibration.py` and `calibration_images.py` with `-m 1`, through `utils.Calibrator`) does **not** use this guess. On `synthetic_data_fisheye`, `calibration_images.py -m 1` accepts all 15 views but still fails: it stops with the same assertion. Corner changes of under 0.1 px can turn this into a divergence instead (a `reproj_err` of about 265 px), so expect either failure. So the fisheye result below shows what OpenCV recovers from a reasonable start, not what the repo's scripts give for this camera. Real fisheye lenses whose focal length is well below $`\max(w, h)/2`$ may hit the same problem in the repo's scripts.
+
+Output for the default images:
+```
+camera model: pinhole
+corner detection vs truth over 15 views: mean 0.0474 px, max 0.1692 px
+
+quantity              true    estimate       error
+f (= fy)         1150.0000   1149.7996     -0.2004
+a (= fx / fy)       1.0435      1.0435      0.0000
+u0                960.0000    960.0510      0.0510
+v0                540.0000    540.4055      0.4055
+k1                 -0.2000     -0.2000      0.0000
+k2                  0.0000     -0.0001     -0.0001
+p1                  0.0000      0.0000      0.0000
+p2                  0.0000      0.0000      0.0000
+k3                  0.0000      0.0001      0.0001
+RMS error                       0.0509  px
+```
+```
+camera model: fisheye
+corner detection vs truth over 15 views: mean 0.0520 px, max 0.2565 px
+
+quantity              true    estimate       error
+f (= fy)          350.0000    350.0518      0.0518
+a (= fx / fy)       1.0000      1.0000     -0.0000
+u0                640.0000    639.9469     -0.0531
+v0                480.0000    479.9543     -0.0457
+k1                  0.0500      0.0498     -0.0002
+k2                 -0.0100     -0.0097      0.0003
+k3                  0.0020      0.0019     -0.0001
+k4                 -0.0005     -0.0005     -0.0000
+RMS error                       0.0519  px
+```
+```
+camera model: double_sphere
+corner detection vs truth over 15 views: mean 0.0494 px, max 0.1734 px
+
+quantity              true    estimate       error
+f (= fy)          350.0000    350.2758      0.2758
+a (= fx / fy)       1.0000      1.0000     -0.0000
+u0                640.0000    640.0232      0.0232
+v0                480.0000    480.0347      0.0347
+xi                 -0.2000     -0.1996      0.0004
+alpha               0.6000      0.6002      0.0002
+RMS error                       0.0482  px
+```
+
+How to read it:
+- **Corner error.** On clean images, about 0.05 px is the corner detector's own error: the rendering itself is exact. A large value (≥ 1 px) means that some corners were detected badly, and the calibration will be off too.
+- **RMS error.** This is the reprojection error of the fitted model on the same images: the root mean square distance per corner, in px, for every model (the value `cv2.calibrateCamera` returns). It stays small even if the estimate is wrong, so judge the result by the `error` column, which only synthetic data can give you.
+- **Zero coefficients.** Small nonzero values for `k2`, `p1`, `p2`, `k3` are normal: the fit uses them to absorb corner noise.
+
+### 3.4. Limits and pitfalls
+
+- **Fisheye calibration needs a good start.** See the note in 3.3. Even from a good start, `cv2.fisheye.calibrate` can stop with the `InitExtrinsics` assertion for some sets of views, on OpenCV 4.14 and 5.0 alike. If that happens, try another `--seed` or more `--views`.
+- **Small squares break corner refinement.** `cornerSubPix` with window `(11, 11)` looks at a 23 × 23 px area. If neighboring corners are closer than that, it mixes them up, and the error can reach several pixels. `--min-spacing` (default 24 px) rejects such views. Keep it above the full window width if you change the window. The same rule holds for real photos: keep the board close enough.
+- **Each model has a limited range.** Pixels outside it have no ray and are painted as described in 3.1; the script prints their share. Board corners are always kept inside the valid range.
+  - Pinhole: with $`k_1 < 0`$ and small $`k_2`$, $`k_3`$, the radial model $`r\,(1 + k_1 r^2 + k_2 r^4 + k_3 r^6)`$ stops increasing at some radius. With the default camera, this leaves about 1.5 % of the sub-samples without a ray, all near the image corners.
+  - Fisheye: $`\theta_d(\theta)`$ stops increasing at `theta_max_deg` (122.7° for the default coefficients); 1.2 % of the sub-samples, at the image corners, lie beyond it.
+  - Double sphere: the model projects only points with $`z > -w_2 \lVert p \rVert`$, where $`w_2`$ depends on $`\xi`$ and $`\alpha`$; 0.1 % of the sub-samples lie outside it.
+- **Boards stay in front of the camera.** Fisheye and double-sphere images can show rays beyond 90°, but board corners are always kept at $`z > 0`$. `cv2.fisheye` computes $`\theta = \arctan(r)`$, which only holds for $`z > 0`$, and `utils.DoubleSphereModel.calibrate` starts from a pinhole pose estimate (`cv2.solvePnP`).
+- **Double-sphere RMS in the repo's scripts.** `utils.DoubleSphereModel.calibrate` returns the RMS over x and y residuals separately, which is $`\sqrt{2}`$ times smaller than the RMS per corner. `verify_synthetic.py` prints the RMS per corner instead, so the three models can be compared. The `reproj_err` from `calibration_images.py -m 2` is the smaller value.
+- **The repo's scripts need more views.** `calibration_images.py` rejects some views by its own checks in `utils.py` (a border check, and a check that each view differs enough from the views already accepted), and by default it needs 40 accepted views. On the 15 default images of each model it accepts all 15, which is still below 40, so lower `-q` to try it, for example:
+  `uv run --frozen python calibration_images.py -i synthetic_data_ds -c "9,6" -m 2 -q 5 -o synthetic_data_ds/calibration.xml -g synthetic_data_ds/good -d synthetic_data_ds/detect`
+- **Boards mostly land in the middle part of the image.** The pose sampler does not push boards into the image corners, where distortion is largest. To test corner coverage, generate more views or widen `--distance` and `--tilt`.
+- **No skew.** OpenCV's `calibrateCamera` cannot estimate skew, so the generator always uses $`\theta = 90^\circ`$.
+- **Smooth lighting barely changes the corner error.** `cornerSubPix` is hardly affected by slow changes of brightness. On the default pinhole camera, `--light-gradient 0.6 --vignette 0.5 --noise 2` gives a corner error of 0.053 px mean and 0.21 px max, against 0.047 px and 0.17 px on clean images. The lighting matters mostly together with noise, where the darker areas have less contrast. Harsh lighting is a different matter (next item).
+- **Shadows and strong glare break corner detection.** Measured with `verify_synthetic.py` (15 views per model, default cameras). Each cell gives the boards found (in brackets, how many of them only `findChessboardCornersSB` found), then the corner error mean / max over the boards found:
+
+  | Effect | Pinhole | Fisheye | Double sphere |
+  | --- | --- | --- | --- |
+  | `--shadow 0.5` | 14 / 15 (8), 0.093 / 3.6 px | 15 / 15 (5), 0.10 / 3.6 px | 15 / 15 (7), 0.096 / 3.0 px |
+  | `--shadow 0.8` (soft or hard edge) | 1 / 15 (1) | 0 / 15 | 2 / 15 (2) |
+  | `--glare 100` | 15 / 15, 0.053 / 0.22 px | 15 / 15, 0.059 / 0.26 px | 15 / 15, 0.055 / 0.34 px |
+  | `--glare 200` | 13 / 15 (11), 0.22 / 63 px | 10 / 15 (8), 0.22 / 26 px | 13 / 15 (11), 0.16 / 29 px |
+  | `--exposure 1.5` | 15 / 15, 0.068 / 0.28 px | 15 / 15, 0.074 / 0.34 px | 15 / 15, 0.067 / 0.38 px |
+  | `--exposure 2.5` | 15 / 15, 0.11 / 0.56 px | 15 / 15, 0.11 / 0.57 px | 15 / 15, 0.11 / 0.59 px |
+  | `--shadow 0.6 --glare 150 --exposure 1.3 --noise 2` | 13 / 15 (13), 0.17 / 4.6 px | 11 / 15 (11), 0.17 / 4.4 px | 11 / 15 (11), 0.15 / 4.3 px |
+
+  - A shadow edge makes `findChessboardCorners` miss many boards: with `--shadow 0.5` it found only 6, 10 and 8 of the 15 boards, and with the combined effects none. With `--shadow 0.5` or more, the shadowed white squares are darker than the gray background (128), which is a likely reason. The fallback, `findChessboardCornersSB`, recovers most boards up to `--shadow 0.5`, but almost none at `--shadow 0.8`. A corner close to the shadow edge can be off by several pixels.
+  - Strong glare washes out the squares near its center: with `--glare 200` the black squares there turn almost white. `findChessboardCorners` found only 2 boards per model; the fallback finds most of the rest, but with some corners wrong by 26–63 px. Such a calibration is far off (for example, f off by 31 px for pinhole).
+  - Overexposure clips the white squares but leaves the corners usable, at about twice the clean error with `--exposure 2.5`.
+  - The fallback accepts boards with badly wrong corners, and so do the repo's scripts, which use the same fallback. With harsh lighting, check the corner error, not only the number of boards found.
+- **Long motion smear breaks corner refinement.** Measured with `verify_synthetic.py` on the default cameras:
+
+  | Camera, `--motion` | Smear per view | Boards found | Corner error, mean / max |
+  | --- | --- | --- | --- |
+  | pinhole, 1° | 16–22 px | 15 / 15 | 0.037 / 0.37 px |
+  | pinhole, 2° (5 views) | 36–44 px | 4 / 5 (2 only by `findChessboardCornersSB`) | 1.79 / 8.97 px |
+  | fisheye, 1° | 5–8 px | 15 / 15 | 0.034 / 0.13 px |
+  | double sphere, 1° | 5–9 px | 15 / 15 | 0.032 / 0.12 px |
+
+  With small smear the error is even a little lower than on clean images, as with `--blur`. In a separate test with 2° on the pinhole camera, `findChessboardCorners` still placed every corner within 3 px, but `cornerSubPix` (window 23 × 23 px) then moved some of them up to 12 px away, because the smear is longer than its window. Keep `motion_smear_px` well below the window width, in real photos too.
+- **Still idealized.** The board is perfectly flat, the camera shakes at a steady speed and the whole image is exposed at once (no rolling shutter), so real photos can still give larger errors than these images.
 
 # To do
 - Make a GUI like [ROS calibration library](https://github.com/ros-perception/image_pipeline/tree/noetic/camera_calibration) to visualize the calibration progress.

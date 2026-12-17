@@ -8,7 +8,9 @@ from math import sqrt, ceil, pi, acos
 from enum import Enum
 from scipy.optimize import least_squares
 
-FISHEYE_CALIBRATION_FLAGS = cv2.fisheye.CALIB_RECOMPUTE_EXTRINSIC | cv2.fisheye.CALIB_FIX_SKEW#+cv2.fisheye.CALIB_CHECK_COND
+# OpenCV 4 keeps the fisheye flags in cv2.fisheye; OpenCV 5 moved them to cv2.
+_FISHEYE_FLAGS = cv2.fisheye if hasattr(cv2.fisheye, "CALIB_RECOMPUTE_EXTRINSIC") else cv2
+FISHEYE_CALIBRATION_FLAGS = _FISHEYE_FLAGS.CALIB_RECOMPUTE_EXTRINSIC | _FISHEYE_FLAGS.CALIB_FIX_SKEW#+_FISHEYE_FLAGS.CALIB_CHECK_COND
 PINHOLE_CALIBRATION_FLAGS = 0
 RGB_CORNER_FLAGS = cv2.CALIB_CB_ADAPTIVE_THRESH + cv2.CALIB_CB_NORMALIZE_IMAGE #| cv2.CALIB_CB_FAST_CHECK
 THERMAL_CORNER_FLAG = cv2.CALIB_CB_ADAPTIVE_THRESH
@@ -311,11 +313,13 @@ class CornerDetector:
         
         if not ret:
             return ret, corners
-        
+        # OpenCV 5 returns (N, 2); the code below uses OpenCV 4's (N, 1, 2) layout.
+        corners = corners.reshape(-1, 1, 2)
+
         # If any corners are within BORDER pixels of the screen edge, reject the detection by setting ok to false
         # NOTE: This may cause problems with very low-resolution cameras, where 8 pixels is a non-negligible fraction
         # of the image size. See http://answers.ros.org/question/3155/how-can-i-calibrate-low-resolution-cameras
-        if not self.is_low_res and not all([(self.nBorders < corners[i, 0, 0] < (self.img_shape[1] - self.nBorders)) and (self.nBorders < corners[i, 0, 1] < (self.img_shape[0] - self.nBorders)) for i in range(corners.shape[0])]):
+        if not self.is_low_res and not all([(self.nBorders < corners[i, 0, 0] < (self.img_shape[0] - self.nBorders)) and (self.nBorders < corners[i, 0, 1] < (self.img_shape[1] - self.nBorders)) for i in range(corners.shape[0])]):
             ret = False
             
         # Ensure that all corner-arrays are going from top to bottom.
@@ -338,11 +342,11 @@ class CornerDetector:
             min_distance = float("inf")
             for row in range(self.nRows):
                 for col in range(self.nCols - 1):
-                    index = row * self.nRows + col
+                    index = row * self.nCols + col
                     min_distance = min(min_distance, _pdist(corners[index, 0], corners[index + 1, 0]))
             for row in range(self.nRows - 1):
                 for col in range(self.nCols):
-                    index = row * self.nRows + col
+                    index = row * self.nCols + col
                     min_distance = min(min_distance, _pdist(corners[index, 0], corners[index + self.nCols, 0]))
             radius = int(ceil(min_distance * 0.5))
             corners = cv2.cornerSubPix(gray, corners, (radius, radius), (-1, -1), SUBPIX_CRITERIA)
@@ -605,8 +609,9 @@ class Calibrator:
             self.D = D.flat[:8].reshape(-1, 1)
         elif self.camera_model == CAMERA_MODEL.FISHEYE:
             intrinsics_in = np.eye(3, dtype=np.float64)
-            ipts = np.asarray(corners, dtype=np.float64)
-            opts = np.asarray(objPoints, dtype=np.float64)
+            # One (1, N, 2) / (1, N, 3) array per view: OpenCV 5 rejects the (N, 1, 2) / (N, 1, 3) layout.
+            ipts = np.asarray(corners, dtype=np.float64).reshape(N_OK, 1, -1, 2)
+            opts = np.asarray(objPoints, dtype=np.float64).reshape(N_OK, 1, -1, 3)
             self.reproj_err, self.K, self.D, self.rvecs, self.tvecs = cv2.fisheye.calibrate(opts, ipts, self.dim, intrinsics_in,
                                                                                        None, flags = self.calibration_flags)
         elif self.camera_model == CAMERA_MODEL.DOUBLE_SPHERE:
