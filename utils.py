@@ -11,6 +11,55 @@ from scipy.optimize import least_squares
 # OpenCV 4 keeps the fisheye flags in cv2.fisheye; OpenCV 5 moved them to cv2.
 _FISHEYE_FLAGS = cv2.fisheye if hasattr(cv2.fisheye, "CALIB_RECOMPUTE_EXTRINSIC") else cv2
 FISHEYE_CALIBRATION_FLAGS = _FISHEYE_FLAGS.CALIB_RECOMPUTE_EXTRINSIC | _FISHEYE_FLAGS.CALIB_FIX_SKEW#+_FISHEYE_FLAGS.CALIB_CHECK_COND
+
+
+FISHEYE_START_STEPS = range(-4, 7)   # starts f0 = max(w, h) / pi * 2^(k/4): 11 starts, 204-1152 px for 1280 x 960
+
+
+def fisheye_initial_guess(dim, k=0):
+    """Start for cv2.fisheye.calibrate (pass it with cv2.CALIB_USE_INTRINSIC_GUESS): focal length
+    f0 = max(w, h) / pi * 2^(k/4), the image center and D = 0. For k = 0 this is an equidistant lens
+    with a 180 degree view across the larger image side."""
+    w, h = dim
+    f0 = max(w, h) / np.pi * 2 ** (k / 4)
+    return np.array([[f0, 0, w / 2 - 0.5], [0, f0, h / 2 - 0.5], [0, 0, 1]]), np.zeros((4, 1))
+
+
+_FISHEYE_FIX_K = _FISHEYE_FLAGS.CALIB_FIX_K1 | _FISHEYE_FLAGS.CALIB_FIX_K2 | _FISHEYE_FLAGS.CALIB_FIX_K3 | _FISHEYE_FLAGS.CALIB_FIX_K4
+
+
+def fisheye_calibrate(opts, ipts, dim, flags=FISHEYE_CALIBRATION_FLAGS):
+    """cv2.fisheye.calibrate from a grid of starts (FISHEYE_START_STEPS), in two stages per start,
+    keeping the result with the lowest RMS error.
+
+    cv2.fisheye.calibrate reaches the true camera only from a limited range of starting focal lengths
+    (see README, section 3.3). From a start that is too high, the first steps push k1..k4 so far that
+    theta_d(theta) stops increasing inside the image; corners beyond that point cannot be undistorted,
+    so the poses of their views break. Stage 1 therefore fits with k1..k4 fixed at 0 (focal length,
+    center and poses only), and stage 2 frees all parameters from that result. If stage 1 fails, stage 2
+    starts from the grid start itself. Neighbouring starts are 2^(1/4) = 1.19 times apart.
+    Returns (rms, K, D, rvecs, tvecs, f0), where f0 is the start that won.
+    Raises the last cv2.error if every start fails."""
+    best, error = None, None
+    flags = flags | cv2.CALIB_USE_INTRINSIC_GUESS
+    for k in FISHEYE_START_STEPS:
+        K0, D0 = fisheye_initial_guess(dim, k)
+        # cv2.fisheye.calibrate writes its result into K and D, so pass copies
+        K1, D1 = K0.copy(), D0.copy()
+        try:
+            _, K1, D1, _, _ = cv2.fisheye.calibrate(opts, ipts, dim, K1, D1, flags=flags | _FISHEYE_FIX_K)
+        except cv2.error:
+            K1, D1 = K0.copy(), D0.copy()
+        try:
+            result = cv2.fisheye.calibrate(opts, ipts, dim, K1.copy(), D1.copy(), flags=flags)
+        except cv2.error as e:
+            error = e
+            continue
+        if best is None or result[0] < best[0]:
+            best = (*result, K0[1, 1])
+    if best is None:
+        raise error
+    return best
 PINHOLE_CALIBRATION_FLAGS = 0
 RGB_CORNER_FLAGS = cv2.CALIB_CB_ADAPTIVE_THRESH + cv2.CALIB_CB_NORMALIZE_IMAGE #| cv2.CALIB_CB_FAST_CHECK
 THERMAL_CORNER_FLAG = cv2.CALIB_CB_ADAPTIVE_THRESH
@@ -183,7 +232,9 @@ class DoubleSphereModel:
         width, height = dim
         nViews = len(objPoints)
 
-        fx0 = fy0 = 0.5 * (width + height) / 2.
+        # Start from an equidistant lens with a 180 degree view across the larger side. The old start,
+        # (width + height) / 4, can end in a wrong local minimum when the views reach the image corners.
+        fx0 = fy0 = max(width, height) / np.pi
         cx0, cy0 = width / 2., height / 2.
         xi0, alpha0 = 0.0, 0.5
 
@@ -608,12 +659,11 @@ class Calibrator:
             # The extra ones include e.g. thin prism coefficients, which we are not interested in.
             self.D = D.flat[:8].reshape(-1, 1)
         elif self.camera_model == CAMERA_MODEL.FISHEYE:
-            intrinsics_in = np.eye(3, dtype=np.float64)
             # One (1, N, 2) / (1, N, 3) array per view: OpenCV 5 rejects the (N, 1, 2) / (N, 1, 3) layout.
             ipts = np.asarray(corners, dtype=np.float64).reshape(N_OK, 1, -1, 2)
             opts = np.asarray(objPoints, dtype=np.float64).reshape(N_OK, 1, -1, 3)
-            self.reproj_err, self.K, self.D, self.rvecs, self.tvecs = cv2.fisheye.calibrate(opts, ipts, self.dim, intrinsics_in,
-                                                                                       None, flags = self.calibration_flags)
+            self.reproj_err, self.K, self.D, self.rvecs, self.tvecs = fisheye_calibrate(opts, ipts, self.dim,
+                                                                                       self.calibration_flags)[:5]
         elif self.camera_model == CAMERA_MODEL.DOUBLE_SPHERE:
             self.reproj_err, self.K, self.D, self.rvecs, self.tvecs = DoubleSphereModel.calibrate(objPoints, corners, self.dim)
 

@@ -10,11 +10,14 @@ Reads the images and ground_truth.json written by synth_chessboard.py, then
    prints true vs estimated parameters:
      pinhole        cv2.calibrateCamera
      fisheye        cv2.fisheye.calibrate, with the flags the repo uses (utils.FISHEYE_CALIBRATION_FLAGS)
-                    plus CALIB_USE_INTRINSIC_GUESS, starting from f0 = max(w, h) / pi
+                    from the repo's grid of 11 starting focal lengths, keeping the lowest RMS
+                    (utils.fisheye_calibrate: f0 = max(w, h) / pi * 2^(k/4), k = -4..6)
      double sphere  utils.DoubleSphereModel.calibrate
 
 The RMS error is the root mean square reprojection distance per corner, in px,
-for every model (the value cv2.calibrateCamera returns).
+for every model (the value cv2.calibrateCamera returns). Views whose own RMS is
+above HIGH_RMS px (wrong corners, or a board pose the solver got wrong) are listed, with the RMS
+of the other views.
 
 Example:
     uv run --frozen python verify_synthetic.py --data synthetic_data
@@ -27,30 +30,29 @@ import os
 import cv2
 import numpy as np
 
-from utils import FISHEYE_CALIBRATION_FLAGS, DoubleSphereModel
+from utils import FISHEYE_CALIBRATION_FLAGS, DoubleSphereModel, fisheye_calibrate
+
+HIGH_RMS = 1.0   # px: views above this are listed after the RMS line
 
 
 def calibrate_pinhole(obj_pts, img_pts, size):
-    rms, K, dist, _, _ = cv2.calibrateCamera(obj_pts, img_pts, size, None, None)
+    rms, K, dist, rvecs, tvecs = cv2.calibrateCamera(obj_pts, img_pts, size, None, None)
     names = ["k1", "k2", "p1", "p2", "k3"]
-    return rms, K, dict(zip(names, dist.ravel()[:5]))
+    err = [cv2.projectPoints(o, r, t, K, dist)[0].reshape(-1, 2) - i.reshape(-1, 2)
+           for o, i, r, t in zip(obj_pts, img_pts, rvecs, tvecs)]
+    return rms, K, dict(zip(names, dist.ravel()[:5])), err
 
 
 def calibrate_fisheye(obj_pts, img_pts, size):
     # one (1, N, 3) / (1, N, 2) float64 array per view, as cv2.fisheye.calibrate needs on OpenCV 5
     opts = [o.reshape(1, -1, 3).astype(np.float64) for o in obj_pts]
     ipts = [i.reshape(1, -1, 2).astype(np.float64) for i in img_pts]
-    # Start from f0 = max(w, h) / pi (an equidistant lens with a 180 degree view across the
-    # larger side), the image center and D = 0; no ground truth is used. Without a guess,
-    # OpenCV's start diverges for the default fisheye camera (see README, section 3.4).
-    w, h = size
-    f0 = max(w, h) / np.pi
-    K0 = np.array([[f0, 0, w / 2 - 0.5], [0, f0, h / 2 - 0.5], [0, 0, 1]])
-    _, K, D, rvecs, tvecs = cv2.fisheye.calibrate(opts, ipts, size, K0, np.zeros(4),
-                                                  flags=FISHEYE_CALIBRATION_FLAGS | cv2.CALIB_USE_INTRINSIC_GUESS)
+    # the repo's grid of starts (utils.fisheye_calibrate); none uses ground truth
+    _, K, D, rvecs, tvecs, f0 = fisheye_calibrate(opts, ipts, size, FISHEYE_CALIBRATION_FLAGS)
+    print(f"fisheye calibration: lowest RMS from the start f0 = {f0:.1f} px")
     err = [cv2.fisheye.projectPoints(o, r, t, K, D)[0].reshape(-1, 2) - i.reshape(-1, 2)
            for o, i, r, t in zip(opts, ipts, rvecs, tvecs)]
-    return rms_of(err), K, dict(zip(["k1", "k2", "k3", "k4"], D.ravel()))
+    return rms_of(err), K, dict(zip(["k1", "k2", "k3", "k4"], D.ravel())), err
 
 
 def calibrate_double_sphere(obj_pts, img_pts, size):
@@ -58,7 +60,7 @@ def calibrate_double_sphere(obj_pts, img_pts, size):
     _, K, D, rvecs, tvecs = DoubleSphereModel.calibrate(opts, img_pts, size)
     model = DoubleSphereModel(K[0, 0], K[1, 1], K[0, 2], K[1, 2], D[0, 0], D[1, 0])
     err = [model.projectPoints(o, r, t) - i.reshape(-1, 2) for o, i, r, t in zip(opts, img_pts, rvecs, tvecs)]
-    return rms_of(err), K, dict(xi=D[0, 0], alpha=D[1, 0])
+    return rms_of(err), K, dict(xi=D[0, 0], alpha=D[1, 0]), err
 
 
 def rms_of(err):
@@ -84,7 +86,7 @@ def main():
     board = np.zeros((rows * cols, 3), np.float32)
     board[:, :2] = np.mgrid[0:cols, 0:rows].T.reshape(-1, 2) * square
 
-    obj_pts, img_pts, errs, n_sb = [], [], [], 0
+    obj_pts, img_pts, errs, n_sb, files = [], [], [], 0, []
     stop = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 1e-3)
     for view in truth["views"]:
         gray = cv2.imread(os.path.join(args.data, view["file"]), cv2.IMREAD_GRAYSCALE)
@@ -104,6 +106,7 @@ def main():
             det = det[::-1]                      # detector may list corners from the other end
         errs.append(np.linalg.norm(det - true, axis=1))
         obj_pts.append(board)
+        files.append(view["file"])
         img_pts.append(det.reshape(-1, 1, 2).astype(np.float32))
     if not img_pts:
         raise SystemExit("no board detected in any image")
@@ -114,7 +117,7 @@ def main():
     print(f"corner detection vs truth over {len(img_pts)} views{sb}: "
           f"mean {e.mean():.4f} px, max {e.max():.4f} px")
 
-    rms, K, dist = calibrate(obj_pts, img_pts, tuple(truth["image_size"]))
+    rms, K, dist, view_err = calibrate(obj_pts, img_pts, tuple(truth["image_size"]))
     Kt, dt = np.array(truth["K"]), np.array(truth["dist"])
     f, a = K[1, 1], K[0, 0] / K[1, 1]           # skew is fixed at 0 (theta = 90 degrees)
     rows_out = [("f (= fy)", truth["f"], f), ("a (= fx / fy)", truth["a"], a),
@@ -124,6 +127,15 @@ def main():
     for name, tv, ev in rows_out:
         print(f"{name:<14}{tv:>12.4f}{ev:>12.4f}{ev - tv:>12.4f}")
     print(f"{'RMS error':<14}{'':>12}{rms:>12.4f}  px")
+    view_rms = [rms_of([e]) for e in view_err]
+    high = [i for i, r in enumerate(view_rms) if r > HIGH_RMS]
+    if high:
+        print(f"\nviews with RMS above {HIGH_RMS:g} px (wrong corners or a wrongly fitted board pose):")
+        for i in high:
+            print(f"  {files[i]}: {view_rms[i]:.4f} px")
+        rest = [e for i, e in enumerate(view_err) if i not in high]
+        if rest:
+            print(f"RMS error of the other {len(rest)} views: {rms_of(rest):.4f} px")
 
 
 if __name__ == "__main__":

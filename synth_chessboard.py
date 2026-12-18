@@ -104,6 +104,9 @@ def parse_args():
                    help="camera rotation during the exposure, degrees, about a random axis per view (0 = off)")
     p.add_argument("--motion-steps", type=int, default=0,
                    help="renders averaged per view for --motion (0 = auto: corner steps of at most 0.5 px)")
+    p.add_argument("--coverage", action="store_true",
+                   help="spread the boards over a 3 x 3 grid of image cells, image corners first, "
+                        "instead of aiming them at the middle of the image")
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args()
     for key, value in DEFAULTS[args.model].items():
@@ -160,6 +163,9 @@ class Pinhole:
 class Fisheye:
     """OpenCV fisheye: theta_d = theta (1 + k1 theta^2 + k2 theta^4 + k3 theta^6 + k4 theta^8)."""
     name, no_ray_value = "fisheye", 0.0
+    # cv2.fisheye.undistortPoints caps theta_d at 90 degrees, and cv2.fisheye.calibrate and solvePnP
+    # build board poses from undistorted points; keep corners 2 degrees below that cap
+    THETA_D_LIMIT = np.radians(88.0)
 
     def __init__(self, K, k):
         self.K, self.k = K, np.asarray(k, float)
@@ -211,7 +217,7 @@ class Fisheye:
         if np.any(cam[:, 2] <= 0):
             return False
         th = np.arctan2(np.hypot(cam[:, 0], cam[:, 1]), cam[:, 2])
-        return bool(th.max() < 0.95 * self.theta_max)
+        return bool(th.max() < 0.95 * self.theta_max and self._theta_d(th).max() < self.THETA_D_LIMIT)
 
     def aim(self, u, v):
         return self.unproject(np.array([[u, v]], float))[0]
@@ -293,8 +299,34 @@ def rotation(axis, angle):
     return cv2.Rodrigues(rvec)[0]
 
 
-def sample_pose(rng, args, cam, obj_pts):
-    """Random board pose with every corner well inside the image and the model's valid range."""
+def pose_corners(args, cam, obj_pts, R, t):
+    """True corner pixels if the pose passes every check (valid range, corner spacing, margin), else None."""
+    if not cam.points_valid(obj_pts @ R.T + t):
+        return None
+    img = cam.project_board(obj_pts, R, t)
+    grid = img.reshape(args.rows, args.cols, 2)
+    spacing = min(np.linalg.norm(np.diff(grid, axis=1), axis=2).min(),
+                  np.linalg.norm(np.diff(grid, axis=0), axis=2).min())
+    if spacing < args.min_spacing:
+        return None
+    m = args.margin
+    if (img[:, 0].min() < m or img[:, 1].min() < m or
+            img[:, 0].max() > args.width - 1 - m or img[:, 1].max() > args.height - 1 - m):
+        return None
+    return img
+
+
+# --coverage: cells (column, row) of a 3 x 3 image grid, the four image corners first, then the edges, then the center
+COVERAGE_CELLS = [(0, 0), (2, 0), (0, 2), (2, 2), (1, 0), (0, 1), (2, 1), (1, 2), (1, 1)]
+
+
+def sample_pose(rng, args, cam, obj_pts, cell=None):
+    """Random board pose with every corner well inside the image and the model's valid range.
+
+    By default the board center is aimed at the middle 80 % of the image; with cell = (column, row), anywhere
+    inside that cell of a 3 x 3 grid over the whole image."""
+    (u_lo, u_hi), (v_lo, v_hi) = ((0.1, 0.9), (0.1, 0.9)) if cell is None else \
+        ((cell[0] / 3, (cell[0] + 1) / 3), (cell[1] / 3, (cell[1] + 1) / 3))
     center_w = np.array([(args.cols - 1) / 2 * args.square, (args.rows - 1) / 2 * args.square, 0.0])
     for _ in range(10000):
         tilt = np.radians(rng.uniform(*args.tilt))
@@ -302,25 +334,15 @@ def sample_pose(rng, args, cam, obj_pts):
         spin = rng.uniform(-np.pi / 6, np.pi / 6)           # rotation of the board in its own plane
         R = rotation([np.cos(phi), np.sin(phi), 0], tilt) @ rotation([0, 0, 1], spin)
         # board center at a random image position and depth
-        d = cam.aim(rng.uniform(0.1, 0.9) * args.width, rng.uniform(0.1, 0.9) * args.height)
+        d = cam.aim(rng.uniform(u_lo, u_hi) * args.width, rng.uniform(v_lo, v_hi) * args.height)
         depth = rng.uniform(*args.distance)
         if not np.all(np.isfinite(d)) or d[2] <= 0.1 * np.linalg.norm(d):
             continue
         center_c = d / d[2] * depth
         t = center_c - R @ center_w
-        if not cam.points_valid(obj_pts @ R.T + t):
-            continue
-        img = cam.project_board(obj_pts, R, t)
-        grid = img.reshape(args.rows, args.cols, 2)
-        spacing = min(np.linalg.norm(np.diff(grid, axis=1), axis=2).min(),
-                      np.linalg.norm(np.diff(grid, axis=0), axis=2).min())
-        if spacing < args.min_spacing:
-            continue
-        m = args.margin
-        if (img[:, 0].min() < m or img[:, 1].min() < m or
-                img[:, 0].max() > args.width - 1 - m or img[:, 1].max() > args.height - 1 - m):
-            continue
-        return R, t, np.degrees(tilt), img
+        img = pose_corners(args, cam, obj_pts, R, t)
+        if img is not None:
+            return R, t, np.degrees(tilt), img
     raise RuntimeError("no valid pose found; widen --distance or --tilt, or lower --margin or --min-spacing")
 
 
@@ -406,6 +428,75 @@ def motion_pose_ok(args, cam, obj_pts, R, t, axis):
     return True
 
 
+ANCHOR_REACH = 100.0     # px: anchor targets lie within this distance of the margin, along each image edge
+ANCHOR_SCALES = np.arange(1.0, 0.29, -0.02)   # target pulled toward the principal point by these factors, in turn
+ANCHOR_TRIES = 300       # random poses tried at each scale
+
+
+def facing(d):
+    """Rotation that turns the camera's z axis onto the unit ray d (so a board at R = I faces along d)."""
+    z = np.array([0.0, 0.0, 1.0])
+    axis = np.cross(z, d)
+    if np.linalg.norm(axis) < 1e-12:
+        return np.eye(3)
+    return rotation(axis, np.arccos(np.clip(z @ d, -1, 1)))
+
+
+def sample_anchored_pose(rng, args, cam, obj_pts, cell):
+    """--coverage, corner cells: put the board corner that faces the image corner close to that image corner.
+
+    The target pixel starts within ANCHOR_REACH px of the margin at the image corner. If no pose passes the checks
+    there, the target is pulled toward the principal point step by step (ANCHOR_SCALES), so the board lands as far
+    out as the camera model allows (fisheye and double sphere cannot reach beyond 90 degrees, see README 3.4).
+    The board faces the camera along the ray to its anchor corner, then gets the usual random tilt and spin.
+    Returns (R, t, tilt_deg, corners, scale), or None if no scale works."""
+    sx, sy = (-1 if cell[0] == 0 else 1), (-1 if cell[1] == 0 else 1)      # image-corner direction
+    qx = 0.0 if sx < 0 else args.width - 1.0
+    qy = 0.0 if sy < 0 else args.height - 1.0
+    pp = cam.K[:2, 2]
+    c = args.cols - 1, args.rows - 1
+    outer = [0, c[0], c[1] * args.cols, c[1] * args.cols + c[0]]           # indices of the 4 outer board corners
+    center_w = np.array([c[0] / 2 * args.square, c[1] / 2 * args.square, 0.0])
+    for scale in ANCHOR_SCALES:
+        for _ in range(ANCHOR_TRIES):
+            far = np.array([qx - sx * (args.margin + 1 + rng.uniform(0, ANCHOR_REACH)),
+                            qy - sy * (args.margin + 1 + rng.uniform(0, ANCHOR_REACH))])
+            target = pp + scale * (far - pp)
+            d = cam.unproject(target.reshape(1, 2))[0]
+            if not np.all(np.isfinite(d)) or d[2] <= 0:
+                continue
+            d = d / np.linalg.norm(d)
+            tilt = np.radians(rng.uniform(*args.tilt))
+            phi = rng.uniform(0, 2 * np.pi)
+            spin = rng.uniform(-np.pi / 6, np.pi / 6)
+            R = facing(d) @ rotation([np.cos(phi), np.sin(phi), 0], tilt) @ rotation([0, 0, 1], spin)
+            # anchor the outer board corner that points most toward the image corner (in the camera's x-y)
+            v = (obj_pts[outer] - center_w) @ R.T
+            k = outer[int(np.argmax(sx * v[:, 0] + sy * v[:, 1]))]
+            t = d * rng.uniform(*args.distance) - R @ obj_pts[k]
+            img = pose_corners(args, cam, obj_pts, R, t)
+            if img is not None:
+                return R, t, np.degrees(tilt), img, float(scale)
+    return None
+
+
+def pose_in_cell(rng, args, cam, obj_pts, cell, name):
+    """Pose for a --coverage cell (anchored for corner cells), else the default sampler.
+
+    Returns (R, t, tilt_deg, corners, info); info is recorded in ground_truth.json."""
+    if cell is not None:
+        if cell[0] != 1 and cell[1] != 1:
+            got = sample_anchored_pose(rng, args, cam, obj_pts, cell)
+            if got is not None:
+                return (*got[:4], dict(cell=list(cell), anchor_scale=got[4]))
+            print(f"  {name}: no valid anchored pose for image cell {cell}, using the cell sampler")
+        try:
+            return (*sample_pose(rng, args, cam, obj_pts, cell), dict(cell=list(cell)))
+        except RuntimeError:
+            print(f"  {name}: no valid pose in image cell {cell}, using the default sampler")
+    return (*sample_pose(rng, args, cam, obj_pts), {})
+
+
 def main():
     args = parse_args()
     rng = np.random.default_rng(args.seed)
@@ -433,12 +524,14 @@ def main():
         light_angle = fx_rng.uniform(0, 2 * np.pi)
         axis = fx_rng.normal(size=3)
         axis /= np.linalg.norm(axis)
-        R, t, tilt, corners = sample_pose(rng, args, cam, obj_pts)
+        name = f"view_{i:02d}.png"
+        cell = COVERAGE_CELLS[i % len(COVERAGE_CELLS)] if args.coverage else None
+        R, t, tilt, corners, cell_info = pose_in_cell(rng, args, cam, obj_pts, cell, name)
         if args.motion > 0:
             for _ in range(1000):
                 if motion_pose_ok(args, cam, obj_pts, R, t, axis):
                     break
-                R, t, tilt, corners = sample_pose(rng, args, cam, obj_pts)
+                R, t, tilt, corners, cell_info = pose_in_cell(rng, args, cam, obj_pts, cell, name)
             else:
                 raise RuntimeError("no pose keeps the board inside the image during --motion; lower it")
         light_dir = (np.cos(light_angle), np.sin(light_angle)) if args.light_gradient > 0 else None
@@ -446,7 +539,7 @@ def main():
         shadow_angle = harsh_rng.uniform(0, 2 * np.pi)
         shadow_pt = harsh_rng.uniform(0, 1, 2) * (grid_w, grid_h)
         glare_pt = harsh_rng.uniform(0, 1, 2) * (grid_w, grid_h)
-        harsh, extra = {}, {}
+        harsh, extra = {}, dict(cell_info)
         if args.shadow > 0:
             n = np.array([np.cos(shadow_angle), np.sin(shadow_angle)])
             harsh["shadow"] = (n[0], n[1], float(n @ shadow_pt))
@@ -474,12 +567,15 @@ def main():
             img = img * args.exposure
         if args.noise > 0:
             img = img + rng.normal(0, args.noise, img.shape)
-        name = f"view_{i:02d}.png"
         cv2.imwrite(os.path.join(args.out, name), np.clip(np.rint(img), 0, 255).astype(np.uint8))
         views.append(dict(file=name, rvec=cv2.Rodrigues(R)[0].ravel().tolist(), tvec=t.tolist(),
                           tilt_deg=float(tilt), corners=corners.tolist(), **extra))
         depth = (R @ [(args.cols - 1) / 2 * args.square, (args.rows - 1) / 2 * args.square, 0] + t)[2]
         msg = f"  {name}: tilt {tilt:4.1f} deg, board-center depth {depth:.3f} m"
+        if cell is not None:
+            msg += f", image cell {cell}"
+            if "anchor_scale" in extra:
+                msg += f" (anchored, target scale {extra['anchor_scale']:.2f})"
         if args.motion > 0:
             msg += f", motion smear {extra['motion_smear_px']:.1f} px in {extra['motion_steps']} renders"
         print(msg)
@@ -488,7 +584,7 @@ def main():
                  f=args.f, a=args.a, board=dict(cols=args.cols, rows=args.rows, square=args.square),
                  blur=args.blur, noise=args.noise, light_gradient=args.light_gradient, vignette=args.vignette,
                  motion_deg=args.motion, shadow=args.shadow, shadow_soft=args.shadow_soft, glare=args.glare,
-                 glare_radius=args.glare_radius, exposure=args.exposure, seed=args.seed, supersampling=args.ss, views=views)
+                 glare_radius=args.glare_radius, exposure=args.exposure, coverage=args.coverage, seed=args.seed, supersampling=args.ss, views=views)
     with open(os.path.join(args.out, "ground_truth.json"), "w") as fp:
         json.dump(truth, fp, indent=1)
     print(f"wrote {args.views} images and ground_truth.json to {args.out}/")
